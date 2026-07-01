@@ -191,10 +191,10 @@ class Sm90ConsumerGemmUniversal {
     EpilogueArguments epilogue{};
     KernelHardwareInfo hw_info{};
     TileSchedulerArguments scheduler{};
-    void *ptr_barrier;
+    void *ptr_barrier;                    //* 与 A2A kernel 共享的 barrier 数组
     int rank;
     int world_size;
-    int m_per_data_chunk;
+    int m_per_data_chunk;                 //* barrier 沿 M 轴的粒度（= A2A 的 TILE_M）
   };
 
   // Kernel entry point API
@@ -370,9 +370,9 @@ class Sm90ConsumerGemmUniversal {
 #  define ENABLE_SM90_KERNEL_LEVEL 1
 #endif
 // Any Tensor Op MMA Atom in the WGMMA ISA is arch conditional to sm90a.
-#if ! defined(ENABLE_SM90_KERNEL_LEVEL)
-    printf("ERROR : Arch conditional MMA instruction used without targeting appropriate compute capability. Aborting.\n");
-#else
+// #if ! defined(ENABLE_SM90_KERNEL_LEVEL)
+//     printf("ERROR : Arch conditional MMA instruction used without targeting appropriate compute capability. Aborting.\n");
+// #else
 
     // Preconditions
     static_assert(NumMMAThreads == 256, "Cooperative kernel must have TiledMMA operating using 256 threads.");
@@ -452,7 +452,7 @@ class Sm90ConsumerGemmUniversal {
     }
     EpiLoadPipeline epi_load_pipeline(shared_storage.pipelines.epi_load, epi_load_pipeline_params);
 
-    // Epilogue Store pipeline
+    //!  Epilogue Store pipeline
     using EpiStorePipeline = typename CollectiveEpilogue::StorePipeline;
     typename EpiStorePipeline::Params epi_store_pipeline_params;
     epi_store_pipeline_params.always_wait = true;
@@ -493,20 +493,21 @@ class Sm90ConsumerGemmUniversal {
 
     // Get the appropriate blocks for this thread block -- potential for thread block locality
     TiledMma tiled_mma;
-    auto blk_shape = TileShape{};                                                                // (BLK_M,BLK_N,BLK_K)
+    auto blk_shape = TileShape{};                                                      //* (BLK_M,BLK_N,BLK_K)
 
     TileScheduler scheduler{params.scheduler};
     auto work_tile_info = scheduler.initial_work_tile_info(ClusterShape{});
 
-
+                                      //!   用 scheduler 给出的work_tile_info.M_idx 去反解自己需要等待的 barrier chunk
     int M = static_cast<int>(get<0>(problem_shape_MNKL));
-    const int data_chunk_id_start =
+    //?  当前 GEMM 要消费的 M 方向 tile”映射到“通信侧已经发布了哪些 barrier chunk”的编号区间
+    const int data_chunk_id_start =                                 //! (1) data_chunk_id_start
         work_tile_info.M_idx * params.TILE_SIZE_M / params.m_per_data_chunk;
     int chunk_m_end = min(work_tile_info.M_idx * params.TILE_SIZE_M + params.TILE_SIZE_M - 1, M - 1);
-    int data_chunk_id_end = chunk_m_end / params.m_per_data_chunk;
+    int data_chunk_id_end = chunk_m_end / params.m_per_data_chunk;  //! (2) data_chunk_id_end
 
     //  if (threadIdx.x == 0 && params.rank == 0) {
-    //   printf(
+    //   printf(  
     //       "... m_per_data_chunk: %d, M: %d, m = %d, data_chunk_id_start = %d\n",
     //       params.m_per_data_chunk,
     //       static_cast<int>(get<0>(problem_shape_MNKL)),
@@ -531,6 +532,8 @@ class Sm90ConsumerGemmUniversal {
     cluster_wait_fn();
 
     // for stream k, may be invalid work tile info(M/N/L/K_idx = -1).
+    //!  data_chunk_id = 当前 tile 覆盖的 M 范围 / TILE_M
+    //!  只检查 M 轴上的 chunk，不区分 K 轴
     if (work_tile_info.is_valid()) {
       if (data_chunk_id_start == data_chunk_id_end) {
         SystemBarrier::wait_eq(params.ptr_barrier, thread_idx, data_chunk_id_end, 1);
@@ -540,7 +543,7 @@ class Sm90ConsumerGemmUniversal {
         }
       }
     }
-
+    //?  一、Producer
     if (warp_group_role == WarpGroupRole::Producer) {
       cutlass::arch::warpgroup_reg_dealloc<LoadRegisterRequirement>();
 
@@ -548,7 +551,7 @@ class Sm90ConsumerGemmUniversal {
       if (producer_warp_role == ProducerWarpRole::Mainloop) {
         // Ensure that the prefetched kernel does not touch
         // unflushed global memory prior to this instruction
-        cutlass::arch::wait_on_dependent_grids();
+        cutlass::arch::wait_on_dependent_grids();     //TODO how to use PDL here?
         bool do_load_order_arrive = true;
         while (work_tile_info.is_valid()) {
           if (!TileScheduler::valid_warpgroup_in_work_tile(work_tile_info)) {
@@ -565,12 +568,13 @@ class Sm90ConsumerGemmUniversal {
 
           // auto offset = work_tile_info.M_idx / params.tiles_per_barrier;
           // WarpBarrier::wait_eq(params.ptr_barrier, thread_idx, offset, 1);
+          //? 计算新 tile 对应的 barrier chunk 范围
           const int new_data_chunk_id_start =
               work_tile_info.M_idx * params.TILE_SIZE_M / params.m_per_data_chunk;
           int new_chunk_m_end = min(work_tile_info.M_idx * params.TILE_SIZE_M + params.TILE_SIZE_M - 1, M - 1);
           int new_data_chunk_id_end = new_chunk_m_end / params.m_per_data_chunk;
 
-
+          //! ！！ 仅当 chunk 范围发生变化时才等待（避免冗余等待）
           if (new_data_chunk_id_start != data_chunk_id_start ||
               new_data_chunk_id_end != data_chunk_id_end) {
             for (int id = new_data_chunk_id_start; id <= new_data_chunk_id_end; ++id) {
@@ -660,7 +664,7 @@ class Sm90ConsumerGemmUniversal {
         collective_epilogue.load_tail(epi_load_pipeline, epi_load_pipe_producer_state);
       } // Epilogue Producer Warp End
     } // Producer Warp Group End
-
+    //?  二、Consumer
     else if (warp_group_role == WarpGroupRole::Consumer0 || warp_group_role == WarpGroupRole::Consumer1) {
       cutlass::arch::warpgroup_reg_alloc<MmaRegisterRequirement>();
 

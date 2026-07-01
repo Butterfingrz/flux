@@ -102,26 +102,26 @@ struct GemmV3PreAttnAllToAllTranspose_Kernel : public GemmV3BaseKernel<GemmMetaT
           return make_declval<EVT_Compute1>();
         }
       };
-
-      using EVT_D = decltype(select_evt_d());
+                                    //! 目的： CustomEVT = Sm90EVT<Sm90AuxSetReady, EVT_D> 挂进 fusion_callbacks
+      using EVT_D = decltype(select_evt_d());                      //* EVT_D 是正常的写回 epilogue OP 
       auto select_evt_final = []() {
-        using AuxSetReadyType = Sm90AuxSetReady<
+        using AuxSetReadyType = Sm90AuxSetReady<                   //?
             DispatchPolicy::StagesD,
             decltype(params.tile_shape()),
             decltype(params.epilogue_tile_mn()),
             ElementD,
             RoundStyle,
             decltype(params.stride_d()),
-            decltype(params.smem_layout_atom_d()),
-            decltype(params.copy_op_r2s())>;
-        return make_declval<Sm90EVT<AuxSetReadyType, EVT_D>>();
-      };
-
+            decltype(params.smem_layout_atom_d()),              //todo Sm90AuxSetReady 要包在 EVT_D 外面
+            decltype(params.copy_op_r2s())>;                    //todo 最终输出 D 已经可以被消费
+        return make_declval<Sm90EVT<AuxSetReadyType, EVT_D>>();     //!   (1)  EVT_D 完成正常的 epilogue 计算
+      };                                                            //!   (2)  在最终把 D 写回 global memory 之后，再执行一个副作用 op：把当前 GEMM tile 对应的 ready flag 写到 barrier buffer
+                                                                    //!   (3)  这样通信 kernel 就能按 tile 粒度知道“哪一块 GEMM 输出已经真正落到显存，可以安全拉取”
       using CustomEVT = decltype(select_evt_final());
 
       using FusionCallbacks = typename cutlass::epilogue::collective::detail::CallbacksBuilder<
           DispatchPolicy,
-          CustomEVT,
+          CustomEVT,                              //? 最后的 epilogue EVT 调用
           decltype(params.tile_shape()),
           decltype(params.epilogue_tile_mn()),
           ElementAccumulator>::Callbacks;
@@ -130,7 +130,8 @@ struct GemmV3PreAttnAllToAllTranspose_Kernel : public GemmV3BaseKernel<GemmMetaT
     using FusionCallbacks = decltype(compose_fusion_callbacks());
     auto new_params = params.dispatch_policy(TypeWrapper<DispatchPolicy>{})
                           .fusion_callbacks(TypeWrapper<FusionCallbacks>{});
-    return cutlass_v3_builder::build_collective_epilogue(new_params);
+    return cutlass_v3_builder::build_collective_epilogue(new_params);       //! 生成的 CollectiveEpilogue
+                                                                            // set fused_fallback fusion 
   }
 
   auto
@@ -155,7 +156,7 @@ struct GemmV3PreAttnAllToAllTranspose_Kernel : public GemmV3BaseKernel<GemmMetaT
         TileScheduler>>();
   }
 };
-
+                                    
 template <class GemmMetaT, class GemmHParamsT, class GemmKernelT>
 class GemmV3PreAttnAllToAllTranspose_Device
     : public GemmV3BaseDevice<
@@ -176,7 +177,7 @@ class GemmV3PreAttnAllToAllTranspose_Device
   static constexpr auto hparams = to_gemm_hparams(GemmHParamsT{});
   static constexpr auto dt_conf = to_gemm_dtype_config(make_gemm_dtype_config(meta.dtype()));
 
-  auto
+  auto     //!    在 host 侧把它转成 CUTLASS Gemm::Arguments，并把 ptr_barriers[args.rank] 填到 epilogue thread args
   to_gemm_args_impl(GemmAllToAllTransposeArguments const &args) const {
     using Gemm = identity_t<decltype(this->gemm_device())>;
     using GemmArguments = typename Gemm::Arguments;
@@ -221,8 +222,8 @@ class GemmV3PreAttnAllToAllTranspose_Device
                 },                   // end binary op
                 {}                   // ternary args : multiply_add
             },
-            {.barrier_ptr_aux = ptr_barriers[args.rank]}  // unary args: aux store D
-        };
+            {.barrier_ptr_aux = ptr_barriers[args.rank]}  //! unary args: aux store D
+        };                                                //! GEMM kernel 只拿本 rank 的 barrier 指针，不涉及远端， pull 模式
       } else {
         epilogue.thread = {
             // unary op: aux store D
@@ -232,7 +233,7 @@ class GemmV3PreAttnAllToAllTranspose_Device
                 {},              // leaf op+args : acc
                 {}               // binary args : multiplies
             },
-            {.barrier_ptr_aux = ptr_barriers[args.rank]}  // unary args: aux store D
+            {.barrier_ptr_aux = ptr_barriers[args.rank]}  //! unary args: aux store D， pull 模式
         };
       }
       return epilogue;
@@ -265,13 +266,13 @@ class GemmV3PreAttnAllToAllTranspose_Device
   to_gemm_args(std::any const &args) const {
     return to_gemm_args_impl(std::any_cast<GemmAllToAllTransposeArguments>(args));
   }
-
+  //?  创建 Producer Ready 粒度的 barrier
   std::size_t
   get_barrier_workspace_size(std::any const &var_args) const override {
     auto align_buffer = [](size_t size) { return (size + 127) / 128 * 128; };
     const auto &args = std::any_cast<GemmAllToAllTransposeArguments>(var_args);
     auto [tile_m, tile_n, tile_k] = hparams.tile_shape();
-    // for each tile, one flag for finished writing to local
+    //!  Producer ready 粒度， 按 GEMM tile，也就是 tile_m × tile_n。一个 barrier flag 对应一个 GEMM CTA tile
     std::size_t nflags = cute::ceil_div(args.m, tile_m) * cute::ceil_div(args.n, tile_n);
     return align_buffer(nflags * sizeof(int));
   }

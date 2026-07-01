@@ -503,7 +503,7 @@ class AGKernelInterNode:
     def gemm_only(
         self, input: torch.Tensor, full_input: torch.Tensor, weight: torch.Tensor
     ) -> torch.Tensor: ...
-
+#! All_to_All + Gemm 签名
 class AllToAllTransposeGemm:
     def __init__(
         self,

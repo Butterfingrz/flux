@@ -14,7 +14,8 @@
 // limitations under the License.
 //
 //===----------------------------------------------------------------------===//
-
+//? 对称 gemm_output_buffer、barrier buffer,sync buffer、peer pointer table、comm_stream、event、hparams 选择
+//? barrier reset、cusum_seq_lens 以及 GEMM/通信的启动顺序
 #include "gemm_a2a_transpose/ths_op/gemm_all2all_transpose.h"
 #include "flux/args/gemm_a2a_transpose.h"
 #include "flux/cuda/cuda_stub.h"
@@ -139,12 +140,14 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
   cudaStream_t comm_stream_;
   cudaEvent_t comm_event_;
   cudaEvent_t ready_event_;
-
+                                          //!  Host 端编排
+  //todo  一、创建 GEMM 输出对称 buffer
   void
   init_output_buffer() {
     int32_t local_seq = this->seq_ / this->sp_size_;
     int32_t gemm_m = this->bs_ * local_seq;
     int32_t gemm_n = this->n_dim_;
+    //?  通过 IPC/NVSHMEM 分配对称 tensor，所有 local rank 都能访问彼此的显存
     this->gemm_output_buffers_ = flux_create_tensor_list(
         {this->max_num_comm_buf_, gemm_m, gemm_n}, this->output_dtype_, this->pg_world_.get());
     this->gemm_output_buffer_ = this->gemm_output_buffers_[this->local_rank_];
@@ -152,12 +155,14 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
     FLUX_CHECK(this->gemm_output_ptrs_.size() == this->sp_size_);
     FLUX_CHECK(this->gemm_output_buffers_.size() == this->local_world_size_);
     int32_t sp_group_offset = this->local_rank_ / this->sp_size_ * this->sp_size_;
+    //?  gemm_output_ptrs_[i] 存的是 SP group 中第 i 个 peer 的 GEMM 输出 buffer 的起始地址。这些地址对本 GPU 是直接可解引用的（NVLink P2P 或 NVSHMEM 地址映射
     for (int32_t i = 0; i < this->sp_size_; ++i) {
       this->gemm_output_ptrs_[i] = this->gemm_output_buffers_[i + sp_group_offset].data_ptr();
       FLUX_CHECK(this->gemm_output_ptrs_[i] != nullptr) << "ptr of symm buf is invalid.";
     }
 
     const int ptrs_buffer_bytes = sizeof(void *) * (this->sp_size_);
+    //! 将创建的 buffer 和 barrier 拷贝到 device Tensor 上
     this->gemm_output_ptrs_buffer_ = torch::empty(
         {ptrs_buffer_bytes}, at::TensorOptions(at::kCUDA).dtype(at::ScalarType::Byte));
     CUDA_CHECK(cudaMemcpy(
@@ -184,7 +189,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
       comm_buf_ptrs_buffer_list_.push_back(comm_buf_pts);
     }
   }
-
+  //todo  二、创建 Barrier 对称 buffer
   void
   init_barrier_buffer(int64_t buffer_size) {
     this->barrier_buffers_ =
@@ -199,7 +204,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
       FLUX_CHECK(this->barrier_ptrs_[i] != nullptr) << "ptr of symm buf is invalid.";
     }
   }
-
+  //todo  三、创建 Group sync buffer
   void
   init_group_sync_buffer() {
     auto intra_node_sync_buffers = flux_create_tensor_list(
@@ -262,7 +267,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
       int32_t max_num_comm_buf)
       : pg_world_(pg_world),
         nnodes_(nnodes),
-        sp_size_(sp_size),
+        sp_size_(sp_size),                //todo
         bs_(bs),
         seq_(seq),
         hidden_dim_(hidden_dim),
@@ -291,7 +296,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
         world_size_ % nnodes_ == 0,
         "invalid nnodes: world_size[" + std::to_string(world_size_) + "] % nnodes[" +
             std::to_string(nnodes_) + "] != 0");
-
+    //? (1) 初始化 GEMM 输出 和 Barrier  Buffer
     this->init_output_buffer();
     this->init_group_sync_buffer();
     int32_t local_seq = this->seq_ / this->local_world_size_;
@@ -305,10 +310,11 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
         (num_tile_m * num_tile_n * sizeof(int32_t) + 127) / 128 * 128;
     // the seq_len of different ranks may vary, so directly allocate the maximum barrier buffer.
     // won't cost a lot of memory
+    //? (2) 创建计算 Stream
     this->init_barrier_buffer(max_barrier_workspace_size);
     CUDA_CHECK(cudaEventCreate(&comm_event_));
     CUDA_CHECK(cudaEventCreate(&ready_event_));
-    CUDA_CHECK(cudaStreamCreateWithPriority(
+    CUDA_CHECK(cudaStreamCreateWithPriority(                  //? 创建 Comm Stream 作为优先 Stream
         &this->comm_stream_, cudaStreamNonBlocking, get_highest_cuda_stream_priority()));
 
     // FLUX_CHECK(has_nvlink()) << "GemmAllToAllTranspose is only supported on nvlink.";
@@ -324,7 +330,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
     // FLUX_CHECK(nnodes_ == 1) << "gemm a2a is only supported on single node.";
     if (comm_op_ == PreAttnAllToAllCommOp::A2ATranspose)
       FLUX_CHECK(gqa_ == 0) << "gqa must be equal to 0 for A2ATranspose";
-    if (comm_op_ == PreAttnAllToAllCommOp::QKVPackA2A)
+    if (comm_op_ == PreAttnAllToAllCommOp::QKVPackA2A)                        //todo  QKVPackA2A for GQA
       FLUX_CHECK(gqa_ > 0) << "gqa must be greater than 0 for QKVPackA2A";
 
     cusum_seq_lens_.resize(sp_size_ + 1, 0);
@@ -350,8 +356,8 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
     int32_t local_nheads = output.size(1);
     int32_t head_dim = output.size(3);
 
-    const int32_t TILE_M = (128 + head_dim - 1) / head_dim * head_dim;
-    const int32_t TILE_N = (512 + head_dim - 1) / head_dim * head_dim;
+    const int32_t TILE_M = (128 + head_dim - 1) / head_dim * head_dim;  //!  ≥128，对齐到 head_dim 
+    const int32_t TILE_N = (512 + head_dim - 1) / head_dim * head_dim;  //!  沿 nheads × head_dim 维度切分，至少 512，向上对齐到 head_dim 的整数倍
     PreAttnAll2AllTransposeParam param = {
         .input_ptrs = (void **)input_ptrs.data_ptr(),
         .output_ptr = output.data_ptr(),
@@ -361,7 +367,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
         .head_dim = head_dim,
         .rank = this->sp_rank_,
         .world_size = this->sp_size_,
-        .TILE_M = TILE_M,
+        .TILE_M = TILE_M,                 //todo 通信 kernel 使用完全不同的 tiling，但通过坐标变换映射回同一个 barrier 网格
         .TILE_N = TILE_N,
         .m_per_barrier = m_per_barrier,
         .n_per_barrier = n_per_barrier,
@@ -382,7 +388,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
       FLUX_CHECK(tensor.size(i) == shapes[i]) << "shape mismatch.";
     CHECK_TYPE(tensor, dtype);
   }
-
+  //!  m_per_barrier / n_per_barrier / cusum_seq_lens 传给通信 kernel
   std::vector<torch::Tensor>
   qkv_pack_a2a_impl(
       torch::Tensor input_ptrs,  // [bs, local_seq_len, nheads * head_dim]
@@ -421,10 +427,10 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
           out_k, std::vector<int64_t>{bs, seq_len, local_k_nheads, head_dim}, this->output_dtype_);
       check_device_tensor(
           out_v, std::vector<int64_t>{bs, seq_len, local_v_nheads, head_dim}, this->output_dtype_);
-    }
-
-    constexpr int32_t TILE_S = 256;
-    constexpr int32_t TILE_NH = 4;
+    } 
+                                          //! 通信 kernel 的切分粒度
+    constexpr int32_t TILE_S = 256;       //todo 固定 Tile_S 大小 256
+    constexpr int32_t TILE_NH = 4;        //todo 固定 TILE_NH 为 4， 这里和计算 GEMM 的 tile_m 和 tile_n 不同
     PreAttnQKVPackA2AParams params = {
         .input_ptrs = (void **)input_ptrs.data_ptr(),
         .q_ptr = (void *)out_q.data_ptr(),
@@ -458,7 +464,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
     this->cusum_seq_lens_.resize(this->sp_size_ + 1);
     this->cusum_seq_lens_[0] = 0;
     if (seq_lens_cpu.has_value()) {
-      FLUX_CHECK(comm_op_ == PreAttnAllToAllCommOp::QKVPackA2A) << "only QKVPackA2A support dp.";
+      FLUX_CHECK(comm_op_ == PreAttnAllToAllCommOp::QKVPackA2A) << "only QKVPackA2A support dp.";   //TODO varlen_seq 处理 DP
       CHECK_NDIM(seq_lens_cpu.value(), 1);
       FLUX_CHECK(seq_lens_cpu.value().device().type() == torch::kCPU)
           << "seq_lens is not on cpu\n";
@@ -478,7 +484,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
       }
     }
   }
-
+  //!
   std::vector<torch::Tensor>
   forward_impl(
       torch::Tensor input,
@@ -497,7 +503,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
     FLUX_CHECK(!input_scale.has_value() && !weight_scale.has_value() && !output_scale.has_value())
         << "GemmAllToAllTranspose does not support scale.";
 
-    CHECK_NDIM(input, 3);  // [bs, local_seq_len, nh * hd]
+    CHECK_NDIM(input, 3);  //? [bs, local_seq_len, nh * hd]
     CHECK_NDIM(weight, 2);
     FLUX_CHECK(input.is_contiguous()) << "input should be contiguous.";
     FLUX_CHECK(weight.is_contiguous()) << "weight should be contiguous.";
@@ -505,7 +511,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
     FLUX_CHECK(input.size(2) == this->hidden_dim_) << "hidden dim mismatch.";
     FLUX_CHECK(input.size(1) <= this->seq_ / this->sp_size_) << "local seq exceeds limit.";
 
-    reset_cusum_seq_lens(input.size(1), seq_lens_cpu);
+    reset_cusum_seq_lens(input.size(1), seq_lens_cpu);      //todo  cal cusum_seq_lens_ for DP 
     if (num_comm_sm == -1) {
       num_comm_sm = this->world_size_;
     }
@@ -521,7 +527,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
       FLUX_CHECK_EQ(weight.size(0), n);
       FLUX_CHECK_EQ(weight.size(1), k);
     }
-
+    //?  (1) GEMM Config Setting
     auto meta = get_gemm_meta(
         this->comm_op_,
         this->input_dtype_,
@@ -529,21 +535,21 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
         this->transpose_weight_,
         /*has_bias=*/bias.has_value(),
         /*fast_accum=*/fast_accum);
-
+    //?  (2) runtime config : Dist config
     auto rt_config = get_rt_config(this->sp_size_, this->nnodes_, m, n, k);
 
     UnifiedGemmHParams hparams = hparams_or_none.has_value()
                                      ? hparams_or_none.value()
                                      : OpRegistry::instance().get_hparams(meta, rt_config);
-    std::unique_ptr<GemmOperatorBase> cutlass_op = OpRegistry::instance().get_op(meta, hparams);
-    auto [tile_m, tile_n, _] = hparams.tile_shape();
+    std::unique_ptr<GemmOperatorBase> cutlass_op = OpRegistry::instance().get_op(meta, hparams);    //! 获取注册的 CUTLASS kernel
+    auto [tile_m, tile_n, _] = hparams.tile_shape();            //* 提取 tile_shape
 
     std::any gemm_args;
     auto data_ptr_or = [](auto &&t, void *other) -> void * {
       return t.has_value() ? t->data_ptr() : other;
     };
 
-    gemm_args = GemmAllToAllTransposeArguments{
+    gemm_args = GemmAllToAllTransposeArguments{                 //?  (3) 组装 Gemm 参数 GemmAllToAllTransposeArguments
         .m = m,
         .n = n,
         .k = k,
@@ -555,13 +561,13 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
         .input = input.data_ptr(),
         .weight = weight.data_ptr(),
         .bias = data_ptr_or(bias, nullptr),
-        .gemm_output = this->gemm_output_buffer_.data_ptr(),
-        .barrier_ptrs = this->barrier_ptrs_.data(),
-        .sm_margin = sm_margin + num_comm_sm};
+        .gemm_output = this->gemm_output_buffer_.data_ptr(),    //! 本地的 peer buffer 中
+        .barrier_ptrs = this->barrier_ptrs_.data(),             //!  所有 rank 上的 barrier_ptr, 在 Sm90AuxSetReady 中使用
+        .sm_margin = sm_margin + num_comm_sm};                  //todo  通信 SM 预留
 
     sp_group_barrier_all(stream);
-
-    int64_t barrier_workspace_size = cutlass_op->get_barrier_workspace_size(gemm_args);
+    //* 拿到 all2all 通信的 barrier size
+    int64_t barrier_workspace_size = cutlass_op->get_barrier_workspace_size(gemm_args);     // 标准 cutlass 写法
 
     torch::Tensor out_q_tensor;
 
@@ -569,7 +575,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
     int32_t seq_len = this->cusum_seq_lens_[this->sp_size_];
     int32_t local_nheads = this->n_dim_ / this->head_dim_ / this->sp_size_;
     int32_t local_q_nheads, local_k_nheads, local_v_nheads;
-
+    //! 处理 非 GQA 情况下 qkv 输出 Tensor 分配
     if (gqa_ == 0) {
       local_q_nheads = local_nheads;
       local_k_nheads = 0;
@@ -588,29 +594,30 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
             std::vector<int64_t>{bs, local_q_nheads, seq_len, this->head_dim_},
             this->output_dtype_);
       }
-    } else {
+    } else {      //!  处理 GQA 下使用 qkv unpack 情况下输出维度： gqa_ = num_q_heads / num_kv_heads
       FLUX_CHECK(local_nheads % (gqa_ + 2) == 0);
       local_q_nheads = local_nheads / (gqa_ + 2) * gqa_;
       local_k_nheads = local_nheads / (gqa_ + 2);
       local_v_nheads = local_k_nheads;
     }
-
+    //?  (4) Barrier 重置
     FLUX_CHECK(this->barrier_buffer_.nbytes() >= barrier_workspace_size);
     this->reset_barrier(stream);
     // this group barrier ensure that all signals are reset before launch communication kernel
     // under pull mode.
-    sp_group_barrier_all(stream);
+    sp_group_barrier_all(stream);     //todo signal 清零再启动通信 kernel
 
     int64_t workspace_size = cutlass_op->get_workspace_size(gemm_args);
     this->lazy_init_gemm_workspace_buffer(input, workspace_size);
-
+    //?   GEMM run 之前 EventRecord
     CUDA_CHECK(cudaEventRecord(this->ready_event_, stream));
-
+    //?   (5) 启动 GEMM kernel
     cutlass_op->run(
         gemm_args, workspace_size ? this->gemm_workspace_buffer_.data_ptr() : nullptr, stream);
-
-    CUDA_CHECK(cudaStreamWaitEvent(this->comm_stream_, this->ready_event_));
+    //?   Comm Stream WaitEvent
+    CUDA_CHECK(cudaStreamWaitEvent(this->comm_stream_, this->ready_event_));      //! tile-ready signal
     if (get_int_from_env("CUDA_DEVICE_MAX_CONNECTIONS", -1) != 1) {
+    //todo   在 GPU 硬件层插入一个轮询内存值的等待操作。comm_stream 上的 SM 执行到这里时会在硬件层自旋，直到 barrier_buffer_.data_ptr()[0] 的值等于 1
       CU_CHECK(CUStreamWaitValue(
           this->comm_stream_,
           (CUdeviceptr)(this->barrier_buffer_.data_ptr()),
@@ -620,18 +627,18 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
 
     std::vector<torch::Tensor> outs;
 
-    // dispatch communication kernel
+    //?  (6) 通信 kernel 启动 ： dispatch communication kernel
     if (comm_op_ == PreAttnAllToAllCommOp::A2ATranspose) {
       out_q_tensor = a2a_transpose_impl(
           this->gemm_output_ptrs_buffer_,
           out_q_tensor,
-          tile_m,
+          tile_m,                 //! 把 tile_m / tile_n 原样传给通信 kernel，让消费侧知道 barrier 粒度
           tile_n,
           num_comm_sm,
           this->comm_stream_);
       outs = {out_q_tensor};
     } else if (comm_op_ == PreAttnAllToAllCommOp::QKVPackA2A) {
-      outs = qkv_pack_a2a_impl(
+      outs = qkv_pack_a2a_impl(                                   //* 调用 qkv_pack 的 all2all
           this->gemm_output_ptrs_buffer_,
           bs,
           seq_len,
@@ -639,7 +646,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
           local_q_nheads,
           local_k_nheads,
           local_v_nheads,
-          tile_m,
+          tile_m,               //! 把 tile_m / tile_n 原样传给通信 kernel，让消费侧知道 barrier 粒度
           tile_n,
           num_comm_sm,
           /*skip_barrier=*/false,
@@ -648,6 +655,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
     } else {
       FLUX_CHECK(false) << "Unsupported mode.";
     }
+    //?  (7) 双 stream 同步
     CUDA_CHECK(cudaEventRecord(this->comm_event_, this->comm_stream_));
     CUDA_CHECK(cudaStreamWaitEvent(stream, this->comm_event_));
 
@@ -723,7 +731,7 @@ class GemmAllToAllTransposeOp::GemmAllToAllTransposeOpImpl {
     FLUX_CHECK(comm_op_ == PreAttnAllToAllCommOp::QKVPackA2A);
 
     reset_cusum_seq_lens(qkv.size(1), seq_lens_cpu);
-    if (num_comm_sm == -1) {
+    if (num_comm_sm == -1) {              //todo  默认情况下，通过 kernel 的 SM 分配为 SP_group 的 rank 数
       num_comm_sm = this->world_size_;
     }
     FLUX_CHECK(num_comm_sm > 0);

@@ -51,7 +51,7 @@ __device__ __forceinline__ int32_t
 ceil_div(int32_t a, int32_t b) {
   return (a + b - 1) / b;
 }
-
+//todo 
 __device__ __forceinline__ static int
 ld_acquire(int *ptr) {
   int state = 0;
@@ -60,26 +60,39 @@ ld_acquire(int *ptr) {
   return state;
 }
 
+//todo 通过 Barrier 中间层, 通信 kernel 通过轮询等待 Producer 的 2D barrier 空间中的一个矩形区域均为 1，计算结果写入了
 __device__ __forceinline__ void
 wait_ready(
     const int32_t remote_rank,
     const All2AllTransposeTileInfo &tile_info,
     const PreAttnAll2AllTransposeParam &param) {
+  //? 第一层：Consumer tile → Producer M 坐标: Seq
+  //! tile_info.seq_begin/end 是全局 seq 坐标，需要转换成 remote_rank 上 GEMM 的 M 坐标
   int32_t producer_m_begin = tile_info.bs_idx * param.local_seq_len + tile_info.seq_begin -
                              remote_rank * param.local_seq_len;
   int32_t producer_m_end = tile_info.bs_idx * param.local_seq_len + tile_info.seq_end -
                            remote_rank * param.local_seq_len;
+
+  //? 第二层：Consumer tile → Producer N 坐标: Head
+  //! nh_begin/end 是本 rank 的 local head 索引，需要加上 rank * local_nheads 得到全局 head 索引
+  //! 然后乘以 head_dim 得到 N 轴像素坐标
   int32_t producer_n_begin =
       (tile_info.nh_begin + param.rank * param.local_nheads) * param.head_dim;
   int32_t producer_n_end = (tile_info.nh_end + param.rank * param.local_nheads) * param.head_dim;
-  int32_t barrier_m_begin = producer_m_begin / param.m_per_barrier;
+
+  //? 第三层：Producer M/N 坐标 → Barrier 网格索引
+  //! 除以 m_per_barrier/n_per_barrier（就是 GEMM 的 tile_m/tile_n）就得到了 barrier 网格中的行列范围
+  int32_t barrier_m_begin = producer_m_begin / param.m_per_barrier;       //*  m_per_barrier = GEMM tile_m
   int32_t barrier_m_end = (producer_m_end - 1) / param.m_per_barrier;
-  int32_t barrier_n_begin = producer_n_begin / param.n_per_barrier;
+  int32_t barrier_n_begin = producer_n_begin / param.n_per_barrier;       //*  n_per_barrier = GEMM tile_n
   int32_t barrier_n_end = (producer_n_end - 1) / param.n_per_barrier;
+
   int32_t num_barriers_per_row =
       ceil_div(param.local_nheads * param.head_dim * param.world_size, param.n_per_barrier);
   int32_t *barrier_ptr = (int32_t *)param.barrier_ptrs[remote_rank];
 
+  //? 第四层：等待矩形区域内所有 flag
+  //! Block 内所有线程并行轮询矩形区域内的 barrier flag，然后 __syncthreads() 确保整个 block 都看到所有 flag ready 后才开始拉取数据。
   int32_t num_barriers =
       (barrier_m_end - barrier_m_begin + 1) * (barrier_n_end - barrier_n_begin + 1);
   for (int32_t i = threadIdx.x; i < num_barriers; i += blockDim.x) {
@@ -150,7 +163,7 @@ pull_tile_to_local(
         input_seq_idx * vec_hidden_dim + input_nh_idx * vec_head_dim + hd_idx;
     const int32_t out_offset =
         out_nh_idx * seq_len * vec_head_dim + out_seq_idx * vec_head_dim + hd_idx;
-    vec_output_ptr[out_offset] = vec_input_ptr[input_offset];
+    vec_output_ptr[out_offset] = vec_input_ptr[input_offset];       //todo 直接对 peer mem 的 ptr 进行 load 
   }
 }
 

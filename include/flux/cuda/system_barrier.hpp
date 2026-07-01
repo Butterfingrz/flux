@@ -88,7 +88,7 @@ struct GenericSystemBarrier : public GenericBarrier<Sync> {
     // clang-format on
     Sync::sync();
   }
-
+  //! Atomic 指令
   CUTLASS_DEVICE
   static void
   wait_eq_reset(void *lock_ptr, int thread_idx, int flag_idx, int val, int reset_val = 0) {

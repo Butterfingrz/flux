@@ -22,8 +22,8 @@ namespace bytedance {
 namespace flux {
 struct PostAttnAll2AllParams {
   void *input_ptr;
-  void **output_ptrs;
-  void **barrier_ptrs;
+  void **output_ptrs;           // nvshmem
+  void **barrier_ptrs;          //
   int32_t **sync_barriers;
   int32_t bs;
   int32_t nheads;
@@ -41,7 +41,7 @@ struct PostAttnAll2AllParams {
 };
 
 enum class SyncMethod : int32_t { SyncNone = 0, SyncAtomic };
-
+//!
 void post_attn_a2a_transpose_impl(
     const PostAttnAll2AllParams &param,
     DataTypeEnum input_dtype,

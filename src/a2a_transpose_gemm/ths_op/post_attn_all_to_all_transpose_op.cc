@@ -162,11 +162,12 @@ PostAttnAllToAllTransposeOp::init_all2all_copy_param(
     this->copy_param_.cusum_seq_lens[i + 1] = sum;
   }
 }
-
+//? 分配对称 comm_output_buffers_
 void
 PostAttnAllToAllTransposeOp::create_symetric_buffers() {
   // input buffer: [bs, s/n, nh*hd]
-  int32_t local_seq = this->seq_ / this->sp_size_;
+  int32_t local_seq = this->seq_ / this->sp_size_;  
+  //!   (1)    定义  comm_out_buf  shape         [max_num_comm_buf, bs, local_seq, nheads * head_dim]
   this->comm_output_buffers_ = flux_create_tensor_list(
       {this->max_num_comm_buf_, this->bs_, local_seq, this->num_heads_ * this->head_dim_},
       this->input_dtype_,
@@ -185,7 +186,7 @@ PostAttnAllToAllTransposeOp::create_symetric_buffers() {
                                 .device_index(at::cuda::current_device())
                                 .dtype(c10::ScalarType::Byte);
 
-  // init copy comm buf ptrs to device tensor
+  //?  init copy comm buf ptrs to device tensor
   for (int32_t i = 0; i < this->max_num_comm_buf_; ++i) {
     torch::Tensor comm_buf_pts =
         torch::empty({ptrs_buffer_size}, at::TensorOptions(at::kCUDA).dtype(at::ScalarType::Byte));
@@ -200,8 +201,9 @@ PostAttnAllToAllTransposeOp::create_symetric_buffers() {
     comm_output_ptrs_buffer_list_.push_back(comm_buf_pts);
   }
 
-  // barrier buffer
+  //? 分配 barrier buffer
   // the last element in barrier buffer as the a2a signal
+  //!    (2)     定义  barrier shape        bs * ceil_div(local_seq, kTileM) + 1 分配，  kTileM = 256        
   this->barrier_buffers_ = flux_create_tensor_list(
       {this->bs_ * ((local_seq + kTileM - 1) / kTileM) + 1},
       c10::ScalarType::Int,
@@ -225,7 +227,7 @@ PostAttnAllToAllTransposeOp::create_symetric_buffers() {
 
   create_sync_buffers();
 }
-
+//!  分配 sync_buffers_
 void
 PostAttnAllToAllTransposeOp::create_sync_buffers() {
   // Each block of local copy kernel needs to be synchronized
@@ -247,6 +249,8 @@ PostAttnAllToAllTransposeOp::create_sync_buffers() {
     this->sync_ptrs_[i] =
         reinterpret_cast<int32_t *>(intra_node_sync_buffers[i + sp_group_offset].data_ptr());
   }
+  //todo  把之前创建的 output_ptrs[] / barrier_ptrs[] / sync_ptrs[] 这些 peer base pointer 
+  //todo  拷贝到 device tensor， kernel 直接索引
   CUDA_CHECK(cudaMemcpy(
       this->sync_ptrs_buffer_.data_ptr(),
       this->sync_ptrs_.data(),
@@ -270,7 +274,7 @@ PostAttnAllToAllTransposeOp::is_p2p_atomic_supported() {
   }
   return p2p_atomic_supported;
 }
-
+//!  返回创建的 comm_buf
 torch::Tensor
 PostAttnAllToAllTransposeOp::get_comm_result(
     int32_t comm_buf_idx,
@@ -304,7 +308,7 @@ PostAttnAllToAllTransposeOp::get_comm_result(
   }
   return out_buffer;
 }
-
+//!  a2a_op.run 的具体逻辑
 torch::Tensor
 PostAttnAllToAllTransposeOp::run(
     torch::Tensor input,

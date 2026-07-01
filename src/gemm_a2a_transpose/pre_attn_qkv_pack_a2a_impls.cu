@@ -99,10 +99,12 @@ wait_ready(
   const int32_t &local_v_nheads = params.local_v_nheads;
   const int32_t local_nheads = local_q_nheads + local_k_nheads + local_v_nheads;
   const int32_t seq_len_offset_remote_rank = params.cusum_seq_lens[remote_rank];
+  //! (1) 输出 tile → 得到生产者 GEMM M/N 坐标
   int32_t producer_m_begin = tile_info.bs_idx * local_seq_len_remote_rank + tile_info.seq_begin -
                              seq_len_offset_remote_rank;
   int32_t producer_m_end = tile_info.bs_idx * local_seq_len_remote_rank + tile_info.seq_end -
                            seq_len_offset_remote_rank;
+  //! linear_tile_idx 解码成“输出逻辑 tile”
   int32_t input_nh_begin = linear_out_nh_idx_to_input_nh_idx(
       tile_info.nh_begin,
       local_q_nheads,
@@ -117,7 +119,7 @@ wait_ready(
       local_v_nheads,
       params.rank,
       params.world_size);
-
+  //!  (2) GEMM M/N 坐标转换到 flat 后的 barrier tile 网格上
   int32_t producer_n_begin = input_nh_begin * params.head_dim;
   int32_t producer_n_end = input_nh_end * params.head_dim;
   int32_t barrier_m_begin = producer_m_begin / params.m_per_barrier;
@@ -130,12 +132,14 @@ wait_ready(
 
   int32_t num_barriers =
       (barrier_m_end - barrier_m_begin + 1) * (barrier_n_end - barrier_n_begin + 1);
+  //! (3) 轮询矩形中所有 barrier flag
   for (int32_t i = threadIdx.x; i < num_barriers; i += blockDim.x) {
     int32_t m_idx = i / (barrier_n_end - barrier_n_begin + 1);
     int32_t n_idx = i % (barrier_n_end - barrier_n_begin + 1);
-    int32_t *flag_ptr =
+    int32_t *flag_ptr =       //? rank_base ptr  +  m/n tile coord 
         barrier_ptr + (m_idx + barrier_m_begin) * num_barriers_per_row + n_idx + barrier_n_begin;
-
+    //todo 等“这个通信 tile 在生产者 GEMM 平面上所跨到的所有 GEMM tile 的 ready flag”。这正是它把自己的 tile 区域映射成 barrier 矩形区间
+    //todo 去等待的核心逻辑
 #pragma unroll 1
     while (ld_acquire(flag_ptr) != 1) {
     }
@@ -144,6 +148,7 @@ wait_ready(
   __syncthreads();
 }
 
+//! write peer buf
 template <typename Element, typename ElementVec, bool kSkipBarrier>
 __device__ __forceinline__ void
 pull_tile_to_local(
@@ -223,10 +228,11 @@ pull_tile_to_local(
     const int32_t input_offset =
         input_seq_idx * vec_hidden_dim + input_nh_idx * vec_head_dim + hd_idx;
     const int32_t out_offset = out_seq_idx * out_seq_stride + out_nh_idx * vec_head_dim + hd_idx;
-    vec_output_ptr[out_offset] = vec_input_ptr[input_offset];
+    vec_output_ptr[out_offset] = vec_input_ptr[input_offset];  //todo
   }
 }
 
+//todo   注意这里是把 flat 之后的 linear 编号的 tile ID, 转换为通信写入 buff 位置的 coord {bs_idx, seq_begin + offset_seq, seq_end + offset_seq, nh_begin, nh_end}
 __device__ __forceinline__ PreAttnQKVPackA2ATileInfo
 get_tile_info(
     int32_t remote_rank, int32_t linear_tile_idx, const PreAttnQKVPackA2AParams &params) {
@@ -234,14 +240,14 @@ get_tile_info(
       params.local_q_nheads + params.local_k_nheads + params.local_v_nheads;
   const int32_t local_seq_len_remote_rank =
       params.cusum_seq_lens[remote_rank + 1] - params.cusum_seq_lens[remote_rank];
-  const int32_t num_tiles_per_bs =
+  const int32_t num_tiles_per_bs =         //! Per Batch / remote_rank 分成 seq-tile 数 × head-tile 数这么多个 tile
       ceil_div(local_seq_len_remote_rank, params.TILE_S) * ceil_div(local_nheads, params.TILE_NH);
   const int32_t bs_idx = linear_tile_idx / num_tiles_per_bs;
   linear_tile_idx = linear_tile_idx - bs_idx * num_tiles_per_bs;
 
   const int32_t num_tiles_nh = ceil_div(local_nheads, params.TILE_NH);
-  const int32_t major_idx = linear_tile_idx / num_tiles_nh;
-  const int32_t minor_idx = linear_tile_idx - major_idx * num_tiles_nh;
+  const int32_t major_idx = linear_tile_idx / num_tiles_nh;                 //! seq 
+  const int32_t minor_idx = linear_tile_idx - major_idx * num_tiles_nh;     //! head
   const int32_t major_begin = major_idx * params.TILE_S;
   const int32_t minor_begin = minor_idx * params.TILE_NH;
 
@@ -249,11 +255,11 @@ get_tile_info(
   const int32_t seq_end = seq_begin + params.TILE_S >= local_seq_len_remote_rank
                               ? local_seq_len_remote_rank
                               : seq_begin + params.TILE_S;
-  const int32_t nh_begin = minor_begin;
+  const int32_t nh_begin = minor_begin;          //! 逻辑输出 head 区间 [Q_local][K_local][V_local] 上的线性编号
   const int32_t nh_end =
-      nh_begin + params.TILE_NH >= local_nheads ? local_nheads : nh_begin + params.TILE_NH;
+      nh_begin + params.TILE_NH >= local_nheads ? local_nheads : nh_begin + params.TILE_NH;   //* 处理边界条件
   const int32_t offset_seq = params.cusum_seq_lens[remote_rank];
-  return {bs_idx, seq_begin + offset_seq, seq_end + offset_seq, nh_begin, nh_end};
+  return {bs_idx, seq_begin + offset_seq, seq_end + offset_seq, nh_begin, nh_end};   //! 将线性 tile 编号解码
 }
 
 __device__ __forceinline__ int32_t
@@ -263,12 +269,12 @@ get_num_tiles_for_target_rank(int32_t target_rank, const PreAttnQKVPackA2AParams
   int32_t local_seq_len =
       params.cusum_seq_lens[target_rank + 1] - params.cusum_seq_lens[target_rank];
   int32_t num_tiles =
-      params.bs * ceil_div(local_seq_len, params.TILE_S) * ceil_div(local_nheads, params.TILE_NH);
+      params.bs * ceil_div(local_seq_len, params.TILE_S) * ceil_div(local_nheads, params.TILE_NH);    //* B * S_TILE * TILE_
   return num_tiles;
 }
 
 }  // namespace
-
+//!  消费侧 pull kernel, 只控制多少 CTA 去分摊这些 tile，不决定数据 tile 形状
 template <typename Element, bool kAligned, bool kSkipBarrier>
 __global__
 __launch_bounds__(kMaxThreadsPerBlock) void pre_attn_qkv_pack_a2a_kernel(
@@ -279,12 +285,12 @@ __launch_bounds__(kMaxThreadsPerBlock) void pre_attn_qkv_pack_a2a_kernel(
     int32_t remote_rank = blockIdx.x / num_block_per_group;
     int32_t num_tiles_remote_rank = get_num_tiles_for_target_rank(remote_rank, params);
     for (int i = group_id; i < num_tiles_remote_rank; i += num_block_per_group) {
-      auto tile_info = get_tile_info(remote_rank, i, params);
+      auto tile_info = get_tile_info(remote_rank, i, params);           //todo 
       using ElementVec = std::conditional_t<kAligned, uint4, Element>;
       pull_tile_to_local<Element, ElementVec, kSkipBarrier>(remote_rank, tile_info, params);
     }
   } else {
-    // 8 is enough to single node
+    //todo 8 is enough to single node
     int32_t num_tiles_per_rank[8];
     int32_t max_num_tiles = 0;
     for (int remote_rank = blockIdx.x, j = 0; remote_rank < params.world_size;
@@ -305,7 +311,7 @@ __launch_bounds__(kMaxThreadsPerBlock) void pre_attn_qkv_pack_a2a_kernel(
     }
   }
 }
-
+//! 
 void
 pre_attn_qkv_pack_a2a_impl(
     const PreAttnQKVPackA2AParams params, DataTypeEnum input_dtype, cudaStream_t stream) {
@@ -317,7 +323,7 @@ pre_attn_qkv_pack_a2a_impl(
        params.world_size % params.num_comm_sm == 0) &&
       params.num_comm_sm > 0);
 
-  int32_t grid_size = params.num_comm_sm;
+  int32_t grid_size = params.num_comm_sm;           //!  PK Grid = 传入的 Comm_SM
   tuple_return_if(
       cute::make_tuple(_BF16{}),
       [&](auto cdtype) { return cdtype == input_dtype; },
@@ -330,7 +336,7 @@ pre_attn_qkv_pack_a2a_impl(
         align &= isAligned<Element, PACK_SIZE>(params.v_ptr);
 
         BOOL_SWITCH(align, kAlign, [&]() {
-          BOOL_SWITCH(params.skip_barrier, kSkipBarrier, [&] {
+          BOOL_SWITCH(params.skip_barrier, kSkipBarrier, [&] { 
             pre_attn_qkv_pack_a2a_kernel<Element, kAlign, kSkipBarrier>
                 <<<grid_size, kThreadsPerBlock, 0, stream>>>(params);
           });

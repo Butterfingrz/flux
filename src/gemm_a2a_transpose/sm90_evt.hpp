@@ -86,8 +86,8 @@ using namespace bytedance::flux;
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
-// Epilogue Store For GemmAllToAllTranspose
-//   Update flag if tile has been written to global memory
+//! Epilogue Store For GemmAllToAllTranspose
+//!   Update flag if tile has been written to global memory
 /////////////////////////////////////////////////////////////////////////////////////////////////
 template <
     int Stages,
@@ -106,7 +106,7 @@ struct Sm90AuxSetReady {
 
   constexpr static bool is_m_major = epilogue::collective::detail::is_m_major<StrideMNL>();
   // Find the max contiguous layout usable by TMA (if EpilogueTile is a non-compact tiler)
-  using SmemShapeTma = decltype(make_shape(
+  using SmemShapeTma = decltype(make_shape(           //* calcul box size
       max_common_vector(make_layout(get<0>(EpilogueTile{})), make_layout(get<0>(EpilogueTile{}))),
       max_common_vector(
           make_layout(get<1>(EpilogueTile{})), make_layout(get<1>(EpilogueTile{})))));
@@ -205,11 +205,11 @@ struct Sm90AuxSetReady {
           problem_shape_mnl(cute::move(problem_shape_mnl)),
           tile_coord_mnl(cute::move(tile_coord_mnl)) {
       auto [M, N, L] = problem_shape_mnl;
-      int m_tiles = cute::ceil_div(M, size<0>(TileShape{}));
+      int m_tiles = cute::ceil_div(M, size<0>(TileShape{}));        //! for 2D barrier
       int n_tiles = cute::ceil_div(N, size<1>(TileShape{}));
       tile_layout = make_layout(make_shape(m_tiles, n_tiles), make_stride(n_tiles, 1));
     }
-
+    //todo  tile_layout 建立了一个 row-major 的 2D → 1D 映射：tile_idx = m * n_tiles + n 
     Params const *params_ptr;
     const int thread_idx;
     const tuple<int32_t, int32_t, int32_t> problem_shape_mnl;
@@ -226,28 +226,28 @@ struct Sm90AuxSetReady {
         Array<ElementInput, FragmentSize> const &frg_input) {
       return frg_input;
     }
-
+    //?  先根据当前 CTA 的 (m, n) tile 坐标算出 tile_idx;  等 TMA store 真正完成  ;  最后把 barrier_ptr[tile_idx] 对应的 flag 置成 ready
     CUTLASS_DEVICE void
-    end() {
+    end() {                              //!  按 tile_layout(m, n) 把每个 GEMM tile 的 ready flag 写到 barrier
       auto [m, n, _] = tile_coord_mnl;
       if (m >= size<0>(tile_layout.shape()) or n >= size<1>(tile_layout.shape())) {
-        // early exit if out of bound
+        //todo  out of bound 越界保护，针对 padding 情况
         return;
       }
-      int tile_idx = tile_layout(m, n);
-      tma_store_wait<0>();
+      int tile_idx = tile_layout(m, n);                                     //? (1) (m, n) tile 按 row-major flatten 成 tile_idx
+      tma_store_wait<0>();                                                  //? (2)  等 TMA store 真正完成
 
-      Barrier::arrive_inc(params_ptr->barrier_ptr, thread_idx, tile_idx);
+      Barrier::arrive_inc(params_ptr->barrier_ptr, thread_idx, tile_idx);   //? (3)  最后把 barrier_ptr[tile_idx] 对应的 flag 置成 ready
     }
   };
 
   template <
       bool ReferenceSrc,  // do register tensors reference the src or dst layout of the
                           // tiled copy
-      class... Args>
-  CUTLASS_DEVICE auto
+      class... Args>          //!  (1) Per CTA -> WorkTileInfo : M_idx, N_idx. L_idx
+  CUTLASS_DEVICE auto         //!  (2) tile-scheduler: blk_coord  -> (3) epilogue : blk_shape
   get_consumer_store_callbacks(ConsumerStoreArgs<Args...> const &args) {
-    auto [tile_M, tile_N, tile_K] = args.tile_shape_mnk;
+    auto [tile_M, tile_N, tile_K] = args.tile_shape_mnk;      //! (4) 从 cst_args 中解出 (m, n) tile 坐标
     auto [M, N, K, L] = args.problem_shape_mnkl;
     auto [m, n, k, l] = args.tile_coord_mnkl;
     auto [epi_tile_m, epi_tile_n] = args.epi_tile;

@@ -43,7 +43,7 @@
 
 namespace bytedance::flux {
 
-#ifdef FLUX_SHM_USE_NVSHMEM
+//#ifdef FLUX_SHM_USE_NVSHMEM
 namespace {
 std::array<const char *, 5> kNvshmemInitStatus = {
     "NVSHMEM_STATUS_NOT_INITIALIZED",
@@ -146,7 +146,7 @@ nvshmem_create_tensor_list(
   return tensors;
 }
 
-#endif
+//#endif
 
 class C10dProcessGroup::Impl {
  public:

@@ -64,7 +64,7 @@ isAligned(void *ptr) {
 }
 
 // TODO(houqi.1993) implement a sync_peers with real multiple grids support.
-// use a cudaLaunchCooperativeLaunch-like implementation but implement ourself
+//?  跨 GPU 的 kernel 启动同步  use a cudaLaunchCooperativeLaunch-like implementation but implement ourself
 __device__ __forceinline__ void
 sync_peers_atomic(int32_t **sync_barriers, int32_t bid, int32_t rank, int32_t world_size) {
   if (threadIdx.x < world_size) {
@@ -87,7 +87,8 @@ sync_peers(int32_t **sync_barriers, int32_t bid, int32_t rank, int32_t world_siz
     __syncthreads();
   }
 }
-
+//! push_tile_to_dst 做的是“按 seq tile 选目标 rank，按全局 head 槽位重排数据，然后由发送端 GPU 直接 store 到目标 GPU 的对称 comm buffer
+//! 最后再用一个 system-scope release
 template <typename Element, typename ElementVec>
 __device__ __forceinline__ void
 push_tile_to_dst(
@@ -95,7 +96,7 @@ push_tile_to_dst(
     int32_t block_per_tile,
     const AttnAll2AllTileInfo &tile_info,
     const PostAttnAll2AllParams &params) {
-  const int32_t group_id = bid % block_per_tile;  // a group of CTA copy a tile
+  const int32_t group_id = bid % block_per_tile;  //!  a group of CTA copy a tile
 
   const int32_t &world_size = params.world_size;
   const int32_t &seq_len = params.seq_len;
@@ -107,16 +108,16 @@ push_tile_to_dst(
   const int32_t local_seq_len = seq_len / world_size;
 
   const int32_t local_nheads = nheads / world_size;
-  const int32_t dst_rank = tile_info.seq_begin / local_seq_len;
+  const int32_t dst_rank = tile_info.seq_begin / local_seq_len;                     //todo 弄清楚只算一次 dst_rank
 
   const int32_t vec_head_dim = head_dim / (sizeof(ElementVec) / sizeof(Element));
   const int32_t vec_hidden_dim = vec_head_dim * nheads;
   const int32_t tile_seq_len = tile_info.seq_end - tile_info.seq_begin;
-  const int32_t nelems = vec_head_dim * local_nheads * tile_seq_len;
+  const int32_t nelems = vec_head_dim * local_nheads * tile_seq_len;      //! 遍历全部 local_nheads，没有 sub-range
   const int32_t num_threads_group = block_per_tile * blockDim.x;
-
+  //todo 循环内部，只有 src_seq_idx 和 dst_seq_idx 进行更新
   for (int32_t i = group_id * blockDim.x + threadIdx.x; i < nelems; i += num_threads_group) {
-    int32_t src_hd_idx = i % vec_head_dim;
+    int32_t src_hd_idx = i % vec_head_dim;                                          //* 
     int32_t src_seq_idx = (i / vec_head_dim) % tile_seq_len + tile_info.seq_begin;
     int32_t src_nh_idx = i / (vec_head_dim * tile_seq_len);
     int32_t dst_seq_idx = src_seq_idx % local_seq_len;
@@ -132,16 +133,16 @@ push_tile_to_dst(
         vec_input_ptr[src_nh_idx * seq_len * vec_head_dim + src_hd_idx];
   }
 
-  __syncthreads();
+  __syncthreads();          //* 
 
   if (threadIdx.x == 0) {
     int32_t num_tiles_per_local_seq = (local_seq_len + params.TILE_M - 1) / params.TILE_M;
     int32_t dst_tile_idx =
         bs_idx * num_tiles_per_local_seq + (tile_info.seq_begin % local_seq_len) / params.TILE_M;
 
-    asm volatile("fence.acq_rel.sys;\n");
+    asm volatile("fence.acq_rel.sys;\n");                     //* ← 独立的 fence
     int32_t *dst_barrier = static_cast<int32_t *>(params.barrier_ptrs[dst_rank]) + dst_tile_idx;
-    int32_t rank_cnt = atomicAdd_system(dst_barrier, -1);
+    int32_t rank_cnt = atomicAdd_system(dst_barrier, -1);     //* ← 编译为 atom.add.relaxed.sys
     // last tile in nheads dim
     if (rank_cnt - 1 == -1 * world_size * block_per_tile) {
       asm volatile("st.global.release.sys.b32 [%0], 1;\n" : : "l"(dst_barrier));
@@ -151,13 +152,13 @@ push_tile_to_dst(
 
 __device__ __forceinline__ AttnAll2AllTileInfo
 get_tile_info(int32_t tile_idx, const PostAttnAll2AllParams &params) {
-  int32_t local_seq_len = params.seq_len / params.world_size;
-  int32_t num_tiles_per_local_seq = (local_seq_len + params.TILE_M - 1) / params.TILE_M;
-  int32_t num_tiles_per_seq = num_tiles_per_local_seq * params.world_size;
-
-  int32_t bs_idx = tile_idx / num_tiles_per_seq;
-  int32_t tile_idx_seq = tile_idx % num_tiles_per_seq;
-  int32_t dst_rank = tile_idx_seq % params.world_size;
+  int32_t local_seq_len = params.seq_len / params.world_size;                             //* 每个 rank 上拥有的 seq_len
+  int32_t num_tiles_per_local_seq = (local_seq_len + params.TILE_M - 1) / params.TILE_M;  //* 每个目标 rank 的本地 sequence 段再按 TILE_M 切 tile
+  int32_t num_tiles_per_seq = num_tiles_per_local_seq * params.world_size;                //* 所有 rank 上总计的 TILE_M 大小的 tile 数
+                                                                //! 最内层按 dst_rank 交错设计 [batch, seq, rank]
+  int32_t bs_idx = tile_idx / num_tiles_per_seq;                
+  int32_t tile_idx_seq = tile_idx % num_tiles_per_seq;  
+  int32_t dst_rank = tile_idx_seq % params.world_size;          //? round robin 交错分配到不同 rank
 
   int32_t seq_begin = tile_idx_seq / params.world_size * params.TILE_M + dst_rank * local_seq_len;
   int32_t seq_end =
@@ -172,8 +173,8 @@ post_attn_all2all_transpose_kernel(const PostAttnAll2AllParams params) {
   int32_t total_tiles = (params.seq_len * params.bs + params.TILE_M - 1) / params.TILE_M;
   int32_t empty_blocks = gridDim.x - params.num_comm_sm;
   if (blockIdx.x < empty_blocks)
-    return;
-  int32_t bid = blockIdx.x - empty_blocks;
+    return;                                   //? 前 (sm_count - num_comm_sm) 个 block 直接退出
+  int32_t bid = blockIdx.x - empty_blocks;    //? ← 有效 block 编号从 0 开始
 
   sync_peers<kSyncMethod>(params.sync_barriers, bid, params.rank, params.world_size);
 
@@ -182,7 +183,7 @@ post_attn_all2all_transpose_kernel(const PostAttnAll2AllParams params) {
     asm volatile("st.relaxed.gpu.global.L1::no_allocate.b32 [%0], 1;" : : "l"(params.a2a_signal));
   }
 
-  if (params.num_comm_sm > params.world_size) {
+  if (params.num_comm_sm > params.world_size) {       // 多个 block 协同搬运一个 tile
     const int32_t block_per_tile = params.num_comm_sm / params.world_size;
     // cudaTriggerProgrammaticLaunchCompletion();
     for (int32_t i = bid / block_per_tile; i < total_tiles; i += params.world_size) {
@@ -190,7 +191,7 @@ post_attn_all2all_transpose_kernel(const PostAttnAll2AllParams params) {
       using ElementVec = std::conditional_t<kAligned, uint4, Element>;
       push_tile_to_dst<Element, ElementVec>(bid, block_per_tile, tile_info, params);
     }
-  } else {
+  } else {                                            // 每个 block 独立处理一个 tile
     for (int32_t i = bid; i < total_tiles; i += params.num_comm_sm) {
       auto tile_info = get_tile_info(i, params);
       using ElementVec = std::conditional_t<kAligned, uint4, Element>;
@@ -418,7 +419,7 @@ get_post_attn_all2all_transpose_block_num(int32_t bs, int32_t seq_len, int32_t t
   return sm_count;
 }
 
-// [bs, local_nheads, seq_len, head_dim] => [bs, local_seq_len, nheads, head_dim]
+//!  [bs, local_nheads, seq_len, head_dim] => [bs, local_seq_len, nheads, head_dim]
 void
 post_attn_a2a_transpose_impl(
     const PostAttnAll2AllParams &params,
@@ -429,7 +430,7 @@ post_attn_a2a_transpose_impl(
   int sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
   FLUX_CHECK_LE(params.num_comm_sm, sm_count);
   int32_t local_seq_len = params.seq_len / params.world_size;
-  FLUX_CHECK(local_seq_len % params.TILE_M == 0);
+  FLUX_CHECK(local_seq_len % params.TILE_M == 0);  //todo  强制 local_seq_len % TILE_M == 0, 一个 tile 不会跨 seq shard
   FLUX_CHECK(params.num_comm_sm > 0);
   int32_t grid_size = sm_count;
 
@@ -442,7 +443,7 @@ post_attn_a2a_transpose_impl(
         bool align =
             isAligned<Element, PACK_SIZE>(params.input_ptr) && params.head_dim % PACK_SIZE == 0;
         SYNC_METHOD_SWITCH(sync_method, [&] {
-          BOOL_SWITCH(align, kAligned, [&] {
+          BOOL_SWITCH(align, kAligned, [&] {    //  post_attn_all2all_transpose_kernel 
             post_attn_all2all_transpose_kernel<Element, kAligned, kSyncMethod>
                 <<<grid_size, kThreadsPerBlock, 0, stream>>>(params);
           });

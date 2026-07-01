@@ -20,25 +20,25 @@
 
 namespace bytedance {
 namespace flux {
-struct PreAttnQKVPackA2AParams {
-  void **input_ptrs;
-  void *q_ptr;
+struct PreAttnQKVPackA2AParams {        //? 数据指针（读源 + 写目标）
+  void **input_ptrs;                    //* 所有 rank 的 GEMM 输出 buffer 指针数组
+  void *q_ptr;                          //* input_ptrs[i] 指向 rank i 的 GEMM 输出对称 buffer，布局为 [bs, local_seq_len_i, nheads_total * head_dim]
   void *k_ptr;
-  void *v_ptr;
+  void *v_ptr;                          //* 本地 Q/K/V 输出 buffer
   void *barrier_ptrs[kMaxWorldSize];
-  int32_t bs;
-  int32_t local_q_nheads;
+  int32_t bs;                           //? 形状描述
+  int32_t local_q_nheads;               //* 针对 GQA 的 q,k,v head
   int32_t local_k_nheads;
   int32_t local_v_nheads;
   int32_t head_dim;
-  int32_t rank;
+  int32_t rank;                         //? 分布式拓扑
   int32_t world_size;
-  int32_t TILE_S;   // tile size of output(qkv pack) seq dim
-  int32_t TILE_NH;  // tile size of output(qkv pack) nheads dim
+  int32_t TILE_S;                       //* tile size of output(qkv pack) seq dim
+  int32_t TILE_NH;                      //* tile size of output(qkv pack) nheads dim
   int32_t m_per_barrier;
   int32_t n_per_barrier;
   int32_t num_comm_sm;
-  int32_t cusum_seq_lens[kMaxWorldSize + 1];
+  int32_t cusum_seq_lens[kMaxWorldSize + 1];  //* 各 rank 序列长度的前缀和数组
   bool skip_barrier = false;
 };
 

@@ -290,7 +290,8 @@ class GemmWithBarirer : public torch::CustomClassHolder {
 
 }  // namespace
 
-/// Alltoall+transpose + GEMM Kernel OP
+///! Alltoall+transpose + GEMM Kernel OP  (主实现类)、
+///* 它维护分布式上下文、compute_stream、事件对象、gemm_op 和 a2a_op 两个子算子，并提供 forward / post_attn_a2a / gemm_only / profiling 等接口
 class AllToAllTransposeGemmOp::AllToAllTransposeGemmOpImpl {
  private:
   using FlagType = int32_t;
@@ -304,7 +305,7 @@ class AllToAllTransposeGemmOp::AllToAllTransposeGemmOpImpl {
   int sp_size;
   int sp_rank;
   bool a2a_only;
-  cudaStream_t compute_stream;
+  cudaStream_t compute_stream;      //* 传入的 steam pointor 
   cudaEvent_t cp_event;
   cudaEvent_t ready_event;
   cudaEvent_t compute_event;
@@ -361,7 +362,7 @@ class AllToAllTransposeGemmOp::AllToAllTransposeGemmOpImpl {
     FLUX_CHECK(input_dtype == c10::ScalarType::BFloat16) << "A2A Gemm Only support BF16 input";
     FLUX_CHECK(output_dtype == c10::ScalarType::BFloat16) << "A2A Gemm Only support BF16 output";
     FLUX_CHECK(local_world_size % sp_size == 0) << "local_world_size must be divisible by sp_size";
-    // copy stream
+    //! 拷贝的 cuda stream 设置为 高优先级  cuda stream , copy stream
     CUDA_CHECK(cudaStreamCreateWithPriority(
         &this->compute_stream, cudaStreamNonBlocking, get_highest_cuda_stream_priority()));
     // create events
@@ -513,16 +514,16 @@ class AllToAllTransposeGemmOp::AllToAllTransposeGemmOpImpl {
       c10::optional<UnifiedGemmHParams> const &hparams,
       cudaStream_t stream) {
     if (num_comm_sm == -1) {
-      num_comm_sm = this->world_size;
+      num_comm_sm = this->world_size;       //TODO 为什么设置为 world_size ?
     }
     FLUX_CHECK(num_comm_sm > 0);
-    FLUX_CHECK(!opt.skip_barrier);
+    FLUX_CHECK(!opt.skip_barrier);          //?  显式禁止 skip_barrie, 通信和 GEMM 能安全重叠
     CHECK_NDIM(weight, 2);
     CHECK_NDIM(input, 4);
     FLUX_CHECK(input.is_contiguous()) << "input should be contiguous.";
     FLUX_CHECK(weight.is_contiguous()) << "weight should be contiguous.";
 
-    int N = transpose_weight ? weight.size(1) : weight.size(0);
+    int N = transpose_weight ? weight.size(1) : weight.size(0);           // 根据 weight 算出 N//K
     int K = transpose_weight ? weight.size(0) : weight.size(1);
     int M;
     if (seq_lens_cpu.has_value()) {
@@ -537,29 +538,30 @@ class AllToAllTransposeGemmOp::AllToAllTransposeGemmOpImpl {
       for (int32_t i = 0; i < this->sp_size; ++i) {
         total_seq_len += *(seq_lens_ptr + i);
       }
-      int32_t cur_local_seq_len = *(seq_lens_ptr + this->sp_rank);
+      int32_t cur_local_seq_len = *(seq_lens_ptr + this->sp_rank);    //* 根据 seq_lens_cpu 是否存在算出本 rank 的 M 
       int bs = input.numel() / (K / this->sp_size) / total_seq_len;
       M = cur_local_seq_len * bs;
     } else {
       M = input.numel() / K;
-    }
+    }                                                       //? (1) 取出 barrier 和通信输出 buffer 的 view
     torch::Tensor barrier = a2a_op.local_barrier_buffer();
-    torch::Tensor gemm_input_buffer =
+    torch::Tensor gemm_input_buffer =  //todo [零拷贝缓冲区提取] 按 (bs, seq, nh, hd) 行优先展开的，把前两个维度合并为 M、后两个维度合并为 K，得到的 2D
         a2a_op.local_comm_output_buffer().reshape(-1).slice(0, 0, (size_t)M * K).reshape({M, K});
     at::optional<torch::Tensor> input_scale_tensor = c10::nullopt;
 
     FLUX_CHECK(!transpose_weight);
     FLUX_CHECK(!input_scale.has_value() && !weight_scale.has_value() && !output_scale.has_value())
         << "A2A Gemm does not support scale.";
-
+                                                            //! (2) ready_event 保证 compute_stream 不提前启动
     CUDA_CHECK(cudaEventRecord(this->ready_event, stream));
     CUDA_CHECK(cudaStreamWaitEvent(this->compute_stream, this->ready_event));
-
-    if (seq_lens_cpu.has_value())
+                                                            //? (3) A2A 在 user stream 启动
+    if (seq_lens_cpu.has_value())               
       a2a_op.run(input, seq_lens_cpu.value(), opt, /*comm_buf_idx*/ 0, num_comm_sm, stream);
     else
       a2a_op.run(input, opt, /*comm_buf_idx*/ 0, num_comm_sm, stream);
-
+    //! (4) 读取在 A2A 产出的 gemm_input_buffer 作为输入，进行 gemm 计算
+    //! GEMM 在高优先级 compute_stream 启动 — CUStreamWaitValue 等 a2a_signal，per-tile wait_eq 等 barrier, 做同步衔接
     auto result = this->gemm_op.forward(
         gemm_input_buffer,
         std::move(weight),
@@ -586,9 +588,9 @@ class AllToAllTransposeGemmOp::AllToAllTransposeGemmOpImpl {
           cudaMemcpyDeviceToDevice,
           this->compute_stream));
     }
-    CUDA_CHECK(cudaEventRecord(this->compute_event, this->compute_stream));
+    CUDA_CHECK(cudaEventRecord(this->compute_event, this->compute_stream));       //!  (5) Event 终点同步 + 状态清理
     CUDA_CHECK(cudaStreamWaitEvent(stream, this->compute_event));
-    a2a_op.reset_signals(opt, stream);
+    a2a_op.reset_signals(opt, stream);                                            //* a2a 状态清理
     return result;
   }
 

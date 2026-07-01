@@ -134,10 +134,10 @@ class GemmV3PostAttnAllToAllTranspose_Device
                          /*epilogue=*/epilogue,
                          /*hw_info=*/hw_info,
                          /*scheduler=*/scheduler,
-                         args.barrier_buffer,
+                         args.barrier_buffer,       //* barrier_buffer
                          args.rank,
                          args.world_size,
-                         args.m_per_barrier};
+                         args.m_per_barrier};       //* m_per_barrier
   }
 
   auto
